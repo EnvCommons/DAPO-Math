@@ -22,11 +22,44 @@ def verify_math_answer(answer: str, reference: str) -> bool:
 
 
 def parse_answer(answer: str) -> list:
-    """Parse math answer with LaTeX handling."""
-    parsed = parse(answer)
+    """Parse math answer with LaTeX handling.
+
+    The whole answer is parsed as one LaTeX expression first. parse() on bare text picks a number out of it
+    ("19^{98}" -> 19, "2^{30} - 1" -> 1), so it is only the fallback.
+    """
+    parsed = parse(f"$ {answer} $")
     if not parsed:
-        parsed = parse(f"$ {answer} $")
+        parsed = parse(answer)
     return parsed
+
+
+## Answer shape
+
+# The tool asks for the final answer, and every reference in the data is an integer. A submission is graded only
+# when it is one number: an integer literal (optionally in $...$, \boxed{...}, with a trailing period or thousands
+# commas) or an arithmetic expression of digits and + - * / ^ ( ) \frac \sqrt \cdot \times. Anything else (a list,
+# "5 or 12", "x = 12", an inequality, text, units, several answers) is not graded: the agent is told to resubmit
+# one number and the attempt is not used. Rejection depends on the shape only, never on whether the value is right.
+_WRAPPERS = re.compile(r"^\s*(?:\$+\s*(.*?)\s*\$+|\\boxed\{(.*)\})\s*\.?\s*$", re.DOTALL)
+_INT_LITERAL = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.0+)?")
+_LATEX_OPS = re.compile(r"\\(?:dfrac|tfrac|frac|sqrt|cdot|times|left|right)(?![A-Za-z])")
+_ARITH_CHARS = re.compile(r"[\d \t+\-*/^().{}]+")
+
+
+def is_single_number(answer: str) -> bool:
+    s = answer.strip()
+    for _ in range(3):  # $\boxed{12}$, \boxed{$12$}
+        m = _WRAPPERS.match(s)
+        if not m:
+            break
+        s = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+    s = s.rstrip(".").strip() if not re.search(r"\d\.\d", s) else s
+    if _INT_LITERAL.fullmatch(s):
+        return True
+    rest = _LATEX_OPS.sub("*", s)
+    if re.search(r"\d\s+\d", rest):  # "12 13", "12\n13": two numbers, not one
+        return False
+    return bool(re.search(r"\d", rest)) and _ARITH_CHARS.fullmatch(rest) is not None
 
 
 ## Data Models
@@ -120,8 +153,18 @@ class DAPOMath(Environment):
                 finished=True,
             )
 
-        # An empty answer, or one with no number or expression to parse, is
+        # An empty answer, one that is not a single number, or one with no number or expression to parse, is
         # never compared with the solution, so it is not the graded attempt.
+        if not is_single_number(params.answer):
+            return ToolOutput(
+                metadata={"error": "not_a_single_number"},
+                blocks=[TextBlock(text="Your answer is not a single number, so nothing was graded and "
+                                       "this attempt was not used. Submit your final answer as one "
+                                       "integer or one arithmetic expression, with no words, units, "
+                                       "lists, equations or alternatives.")],
+                reward=0,
+                finished=False,
+            )
         if not parse_answer(params.answer):
             return ToolOutput(
                 metadata={"error": "unparseable_answer"},
